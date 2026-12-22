@@ -7,22 +7,36 @@
 #endif
 
 // ==================== 实现文件 ====================
-// 本文件实现 gitlet.h 中声明的全部函数。
-// 按《C-Gitlet 实现步骤》的顺序分阶段补充：
-//   第三阶段：工具函数（哈希、文件读写、目录创建等）
-//   第四阶段：初始化仓库
-//   第五阶段：添加与提交
-//   后续阶段：日志、状态、分支、合并、远程等
+// 按《C-Gitlet 实现步骤》的顺序分阶段补充实现。
+//
+// 组织原则（单一职责）：
+//   1. 内部静态辅助函数：只做一件小事、可被多处复用，不写进 gitlet.h
+//   2. 对外接口函数：一个函数对应一件对外承诺的功能，内部只负责编排辅助函数
+//   3. 命名规则：static 的辅助函数用动词短语（statPath / copyStream），
+//      对外函数保持与接口一致的名字
 
-/* ==================== 第三阶段：工具函数 ==================== */
+/* ==================== 内部静态辅助函数 ==================== */
+// 这些函数只在 gitlet.c 内部使用，不属于对外接口，因此不放进 gitlet.h
 
-// 简化的哈希函数（实际Git使用SHA-1，这里简化处理）
-// 使用 djb2 算法：hash = hash * 33 + c，输出 8 位十六进制字符串
-void computeHash(const char* str, char* output) {
-    if (str == NULL || output == NULL) {
-        return;
+// 取文件状态：拿到信息返回 true，路径不存在或出错返回 false
+static bool statPath(const char* path, struct stat* info) {
+    if (path == NULL || info == NULL) {
+        return false;
     }
+    return stat(path, info) == 0;
+}
 
+// 路径是否是一个已存在的目录（fileExists 无法区分文件和目录，这里补齐）
+static bool directoryExists(const char* path) {
+    struct stat info;
+    if (!statPath(path, &info)) {
+        return false;
+    }
+    return S_ISDIR(info.st_mode) ? true : false;
+}
+
+// 纯计算：djb2 哈希值（hash = hash * 33 + c），不做任何字符串格式化
+static unsigned long computeDjb2(const char* str) {
     unsigned long hash = 5381;
     const unsigned char* s = (const unsigned char*)str;
 
@@ -33,11 +47,44 @@ void computeHash(const char* str, char* output) {
 
     // 只保留低 32 位，保证不同平台上都是固定的 8 位十六进制
     // （Windows 的 long 是 32 位，Linux 是 64 位，不截断会导致两边哈希不一致）
-    hash &= 0xFFFFFFFFUL;
+    return hash & 0xFFFFFFFFUL;
+}
 
-    // 先把输出清零，避免调用方拿到未初始化的尾部字节
+// 纯格式化：把 32 位哈希值写成 8 位十六进制字符串
+static void formatHashHex(unsigned long hash, char* output) {
+    // 先清零，避免调用方拿到未初始化的尾部字节
     memset(output, 0, HASH_LEN + 1);
     sprintf(output, "%08lx", hash);
+}
+
+// 把已打开的两个文件流之间的数据搬完：成功返回 0，读写失败返回 -1
+static int copyStream(FILE* src, FILE* dst) {
+    char buffer[8192];
+    size_t bytes;
+
+    while ((bytes = fread(buffer, 1, sizeof(buffer), src)) > 0) {
+        if (fwrite(buffer, 1, bytes, dst) != bytes) {
+            return -1;  // 写盘失败（磁盘满等）
+        }
+    }
+
+    if (ferror(src)) {
+        return -1;  // 读出错也要判失败，否则会复制出半个文件却报成功
+    }
+
+    return 0;
+}
+
+/* ==================== 第三阶段：工具函数（对外接口） ==================== */
+
+// 简化的哈希函数（实际Git使用SHA-1，这里简化处理）
+// 只负责编排：先算哈希值，再格式化
+void computeHash(const char* str, char* output) {
+    if (str == NULL || output == NULL) {
+        return;
+    }
+
+    formatHashHex(computeDjb2(str), output);
 }
 
 // 读取文件内容：返回实际读取的字节数，失败返回 -1
@@ -81,12 +128,8 @@ int writeFileContent(const char* filepath, const char* content, size_t size) {
 // 检查文件（或目录）是否存在
 // 用 stat 而不是 fopen：fopen 对目录一律失败，会误判 .gitlet 这类目录不存在
 bool fileExists(const char* filepath) {
-    if (filepath == NULL) {
-        return false;
-    }
-
-    struct stat st;
-    return stat(filepath, &st) == 0;
+    struct stat info;
+    return statPath(filepath, &info);
 }
 
 // 复制文件：成功返回 0，失败返回 -1
@@ -106,26 +149,12 @@ int copyFile(const char* src, const char* dst) {
         return -1;
     }
 
-    char buffer[8192];
-    size_t bytes;
-    int ok = 1;
-
-    while ((bytes = fread(buffer, 1, sizeof(buffer), src_file)) > 0) {
-        if (fwrite(buffer, 1, bytes, dst_file) != bytes) {
-            ok = 0;  // 写盘失败（磁盘满等）
-            break;
-        }
-    }
-
-    // 读出错也要判失败，否则会复制出半个文件却返回成功
-    if (ferror(src_file)) {
-        ok = 0;
-    }
+    int result = copyStream(src_file, dst_file);
 
     fclose(src_file);
     fclose(dst_file);
 
-    if (!ok) {
+    if (result != 0) {
         remove(dst);  // 失败时清掉残缺的目标文件
         return -1;
     }
@@ -139,6 +168,11 @@ int createDirectory(const char* dirpath) {
         return -1;
     }
 
+    // 已存在就不再调用系统函数，创建与判断分成两件事
+    if (directoryExists(dirpath)) {
+        return 0;
+    }
+
 #ifdef _WIN32
     int result = _mkdir(dirpath);
 #else
@@ -149,8 +183,9 @@ int createDirectory(const char* dirpath) {
         return 0;
     }
 
-    // 目录已存在也视为成功（初始化时多次调用同一条路径不会报错）
-    if (errno == EEXIST) {
+    // 并发场景下可能刚好被别人建好，EEXIST 且确实是目录才算成功；
+    // 若同名的是普通文件，仍要报错（否则后续写文件会莫名失败）
+    if (errno == EEXIST && directoryExists(dirpath)) {
         return 0;
     }
 

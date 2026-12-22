@@ -35,9 +35,10 @@ static bool directoryExists(const char* path) {
     return S_ISDIR(info.st_mode) ? true : false;
 }
 
-// 纯计算：djb2 哈希值（hash = hash * 33 + c），不做任何字符串格式化
-static unsigned long computeDjb2(const char* str) {
-    unsigned long hash = 5381;
+// 纯计算：把 str 续接到已有的 djb2 哈希值上（hash = hash * 33 + c）
+// 拆成「续接」而不是「一次算完」，是为了让多个片段能串成一次哈希，不用拼接大缓冲区
+static unsigned long extendDjb2(unsigned long seed, const char* str) {
+    unsigned long hash = seed;
     const unsigned char* s = (const unsigned char*)str;
 
     while (*s != '\0') {
@@ -45,9 +46,14 @@ static unsigned long computeDjb2(const char* str) {
         s++;
     }
 
+    return hash;
+}
+
+// 纯计算：djb2 哈希值（hash = hash * 33 + c），不做任何字符串格式化
+static unsigned long computeDjb2(const char* str) {
     // 只保留低 32 位，保证不同平台上都是固定的 8 位十六进制
     // （Windows 的 long 是 32 位，Linux 是 64 位，不截断会导致两边哈希不一致）
-    return hash & 0xFFFFFFFFUL;
+    return extendDjb2(5381UL, str) & 0xFFFFFFFFUL;
 }
 
 // 纯格式化：把 32 位哈希值写成 8 位十六进制字符串
@@ -192,9 +198,9 @@ int createDirectory(const char* dirpath) {
     return -1;
 }
 
-/* ==================== 序列化（最小实现） ==================== */
+/* ==================== 序列化层 ==================== */
 // 职责：只负责「结构体 ↔ 文件」的转换，不掺任何业务判断。
-// 第五阶段会按文档补齐完整版本（含 Blob 的存取），这里的格式保持纯文本、易读易调。
+// 格式统一为纯文本 + 一行一个字段，便于 cat 直接查看和排查。
 
 // 拼接提交文件的路径：.gitlet/commits/<hash>
 static int commitFilePath(const char* hash, char* output, size_t size) {
@@ -214,8 +220,47 @@ static int branchFilePath(const char* name, char* output, size_t size) {
     return 0;
 }
 
+// 拼接 blob 文件的路径：.gitlet/blobs/<hash>
+static int blobFilePath(const char* hash, char* output, size_t size) {
+    if (hash == NULL || output == NULL || size == 0) {
+        return -1;
+    }
+    snprintf(output, size, "%s/%s", BLOBS_DIR, hash);
+    return 0;
+}
+
+// 拼接暂存区文件的路径：.gitlet/staging/staging.txt
+static int stagingFilePath(char* output, size_t size) {
+    if (output == NULL || size == 0) {
+        return -1;
+    }
+    snprintf(output, size, "%s/staging.txt", STAGING_DIR);
+    return 0;
+}
+
+// 去掉字符串末尾的换行（\n 或 \r\n）：只做这一件事
+static void stripNewline(char* line) {
+    size_t length = strlen(line);
+    while (length > 0 && (line[length - 1] == '\n' || line[length - 1] == '\r')) {
+        line[--length] = '\0';
+    }
+}
+
+// 从文件流读一行并去掉换行：成功返回 true，读到末尾返回 false
+static bool readLineTo(FILE* file, char* buffer, int size) {
+    if (file == NULL || buffer == NULL || size <= 1) {
+        return false;
+    }
+    if (fgets(buffer, size, file) == NULL) {
+        return false;
+    }
+    stripNewline(buffer);
+    return true;
+}
+
 // 保存提交到 .gitlet/commits/<hash>：成功返回 0，失败返回 -1
-// 直接流式写入，不拼接整块大缓冲区（Commit 有 290 KB，放栈上会爆）
+// 按文档格式逐行写：hash / parent / merge / message / 时间戳 / 文件数 / 每个文件
+// 直接流式写入，不拼接整块缓冲区（Commit 有 290 KB，拼串会溢出，放栈上会爆）
 int saveCommit(const Commit* commit) {
     if (commit == NULL || commit->hash[0] == '\0') {
         return -1;
@@ -231,18 +276,101 @@ int saveCommit(const Commit* commit) {
         return -1;
     }
 
-    fprintf(file, "hash %s\n", commit->hash);
-    fprintf(file, "parent %s\n", commit->parent_hash);
-    fprintf(file, "merge %s\n", commit->merge_parent_hash);
-    fprintf(file, "message %s\n", commit->message);
-    fprintf(file, "time %ld\n", (long)commit->timestamp);
-    fprintf(file, "files %d\n", commit->file_count);
+    fprintf(file, "%s\n", commit->hash);
+    fprintf(file, "%s\n", commit->parent_hash);
+    fprintf(file, "%s\n", commit->merge_parent_hash);
+    fprintf(file, "%s\n", commit->message);
+    fprintf(file, "%ld\n", (long)commit->timestamp);
+    fprintf(file, "%d\n", commit->file_count);
 
     for (int i = 0; i < commit->file_count && i < MAX_FILES; i++) {
-        fprintf(file, "%s %s\n", commit->file_hashes[i], commit->files[i]);
+        fprintf(file, "%s %s\n", commit->files[i], commit->file_hashes[i]);
     }
 
     fclose(file);
+    return 0;
+}
+
+// 从 .gitlet/commits/<hash> 加载提交：成功返回 0，失败返回 -1
+// 与 saveCommit 严格对称；每行都校验，避免半截文件被当成正常提交
+int loadCommit(const char* hash, Commit* commit) {
+    if (hash == NULL || commit == NULL) {
+        return -1;
+    }
+
+    char path[MAX_PATH_LEN];
+    if (commitFilePath(hash, path, sizeof(path)) != 0) {
+        return -1;
+    }
+    if (!fileExists(path)) {
+        return -1;
+    }
+
+    FILE* file = fopen(path, "rb");
+    if (file == NULL) {
+        return -1;
+    }
+
+    memset(commit, 0, sizeof(*commit));
+
+    // 一行的最大长度：路径 256 + 空格 + 哈希 41，留出余量取 512
+    char line[MAX_PATH_LEN + HASH_LEN + 8];
+    bool ok = true;
+
+    ok = ok && readLineTo(file, line, sizeof(line));
+    if (ok) {
+        strncpy(commit->hash, line, HASH_LEN);
+    }
+
+    ok = ok && readLineTo(file, line, sizeof(line));
+    if (ok) {
+        strncpy(commit->parent_hash, line, HASH_LEN);
+    }
+
+    ok = ok && readLineTo(file, line, sizeof(line));
+    if (ok) {
+        strncpy(commit->merge_parent_hash, line, HASH_LEN);
+    }
+
+    ok = ok && readLineTo(file, line, sizeof(line));
+    if (ok) {
+        strncpy(commit->message, line, MAX_MESSAGE_LEN - 1);
+    }
+
+    ok = ok && readLineTo(file, line, sizeof(line));
+    if (ok) {
+        commit->timestamp = (time_t)atol(line);
+    }
+
+    ok = ok && readLineTo(file, line, sizeof(line));
+    if (ok) {
+        commit->file_count = atoi(line);
+        if (commit->file_count < 0 || commit->file_count > MAX_FILES) {
+            ok = false;
+        }
+    }
+
+    for (int i = 0; ok && i < commit->file_count; i++) {
+        if (!readLineTo(file, line, sizeof(line))) {
+            ok = false;
+            break;
+        }
+        // 路径里可能含空格，按「最后一个空格」切分：前段是路径，后段是哈希
+        char* separator = strrchr(line, ' ');
+        if (separator == NULL) {
+            ok = false;
+            break;
+        }
+        *separator = '\0';
+        strncpy(commit->files[i], line, MAX_PATH_LEN - 1);
+        strncpy(commit->file_hashes[i], separator + 1, HASH_LEN);
+    }
+
+    fclose(file);
+
+    if (!ok) {
+        return -1;
+    }
     return 0;
 }
 
@@ -267,7 +395,9 @@ int saveStagingArea(const StagingArea* staging) {
     }
 
     char path[MAX_PATH_LEN];
-    snprintf(path, sizeof(path), "%s/staging.txt", STAGING_DIR);
+    if (stagingFilePath(path, sizeof(path)) != 0) {
+        return -1;
+    }
 
     FILE* file = fopen(path, "wb");
     if (file == NULL) {
@@ -282,6 +412,80 @@ int saveStagingArea(const StagingArea* staging) {
     fprintf(file, "removed %d\n", staging->removed_count);
     for (int i = 0; i < staging->removed_count && i < MAX_FILES; i++) {
         fprintf(file, "%s\n", staging->removed_files[i]);
+    }
+
+    fclose(file);
+    return 0;
+}
+
+// 从 .gitlet/staging/staging.txt 加载暂存区：成功返回 0，失败返回 -1
+int loadStagingArea(StagingArea* staging) {
+    if (staging == NULL) {
+        return -1;
+    }
+
+    memset(staging, 0, sizeof(*staging));
+
+    char path[MAX_PATH_LEN];
+    if (stagingFilePath(path, sizeof(path)) != 0) {
+        return -1;
+    }
+
+    // 暂存区文件不存在时视作「空暂存区」，不算错误
+    if (!fileExists(path)) {
+        return 0;
+    }
+
+    FILE* file = fopen(path, "rb");
+    if (file == NULL) {
+        return -1;
+    }
+
+    char line[MAX_PATH_LEN + HASH_LEN + 8];
+
+    // 第一段：added <数量> 之后跟若干条「哈希 路径」
+    if (!readLineTo(file, line, sizeof(line))) {
+        fclose(file);
+        return -1;
+    }
+    staging->added_count = atoi(line + strlen("added"));
+    if (staging->added_count < 0 || staging->added_count > MAX_FILES) {
+        fclose(file);
+        return -1;
+    }
+
+    for (int i = 0; i < staging->added_count; i++) {
+        if (!readLineTo(file, line, sizeof(line))) {
+            fclose(file);
+            return -1;
+        }
+        char* separator = strchr(line, ' ');
+        if (separator == NULL) {
+            fclose(file);
+            return -1;
+        }
+        *separator = '\0';
+        strncpy(staging->added_hashes[i], line, HASH_LEN);
+        strncpy(staging->added_files[i], separator + 1, MAX_PATH_LEN - 1);
+    }
+
+    // 第二段：removed <数量> 之后跟若干条路径（路径可能含空格，整行都是路径）
+    if (!readLineTo(file, line, sizeof(line))) {
+        fclose(file);
+        return -1;
+    }
+    staging->removed_count = atoi(line + strlen("removed"));
+    if (staging->removed_count < 0 || staging->removed_count > MAX_FILES) {
+        fclose(file);
+        return -1;
+    }
+
+    for (int i = 0; i < staging->removed_count; i++) {
+        if (!readLineTo(file, line, sizeof(line))) {
+            fclose(file);
+            return -1;
+        }
+        strncpy(staging->removed_files[i], line, MAX_PATH_LEN - 1);
     }
 
     fclose(file);
@@ -401,5 +605,435 @@ int gitletInit(void) {
     }
 
     printf("Gitlet仓库初始化成功！\n");
+    return 0;
+}
+
+/* ==================== 第五阶段：添加与提交 ==================== */
+
+// ---------- 5.1 保存 Blob：以内容哈希为文件名，天然去重 ----------
+int saveBlob(const Blob* blob) {
+    if (blob == NULL || blob->hash[0] == '\0') {
+        return -1;
+    }
+
+    char path[MAX_PATH_LEN];
+    if (blobFilePath(blob->hash, path, sizeof(path)) != 0) {
+        return -1;
+    }
+
+    // 内容寻址：同样的内容哈希必然相同，已存在就不用再写一遍
+    if (fileExists(path)) {
+        return 0;
+    }
+
+    return writeFileContent(path, blob->content, blob->size);
+}
+
+// ---------- 5.2 加载 Blob ----------
+int loadBlob(const char* hash, Blob* blob) {
+    if (hash == NULL || blob == NULL) {
+        return -1;
+    }
+
+    char path[MAX_PATH_LEN];
+    if (blobFilePath(hash, path, sizeof(path)) != 0) {
+        return -1;
+    }
+    if (!fileExists(path)) {
+        return -1;
+    }
+
+    memset(blob, 0, sizeof(*blob));
+    strncpy(blob->hash, hash, HASH_LEN);
+
+    int size = readFileContent(path, blob->content, sizeof(blob->content));
+    if (size < 0) {
+        return -1;
+    }
+
+    blob->size = (size_t)size;
+    return 0;
+}
+
+/* ---------- 暂存区条目操作 ----------
+ * 这一组只动内存里的 StagingArea，不读写文件、不打印，方便被 add/rm 复用 */
+// 在「添加列表」里按路径查找：找到返回下标，没有返回 -1
+static int findAddedIndex(const StagingArea* staging, const char* filepath) {
+    for (int i = 0; i < staging->added_count; i++) {
+        if (strcmp(staging->added_files[i], filepath) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// 在「移除列表」里按路径查找：找到返回下标，没有返回 -1
+static int findRemovedIndex(const StagingArea* staging, const char* filepath) {
+    for (int i = 0; i < staging->removed_count; i++) {
+        if (strcmp(staging->removed_files[i], filepath) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// 删除「移除列表」中的第 index 条（后面的整体前移）：成功返回 0
+static int eraseRemovedAt(StagingArea* staging, int index) {
+    if (index < 0 || index >= staging->removed_count) {
+        return -1;
+    }
+    for (int i = index; i < staging->removed_count - 1; i++) {
+        strcpy(staging->removed_files[i], staging->removed_files[i + 1]);
+    }
+    staging->removed_count--;
+    memset(staging->removed_files[staging->removed_count], 0, MAX_PATH_LEN);
+    return 0;
+}
+
+// 把「路径 + 哈希」写进添加列表：已存在则更新哈希，不存在则追加
+// 返回 1 表示新增，0 表示更新，-1 表示失败（暂存区满）
+static int upsertAdded(StagingArea* staging, const char* filepath, const char* hash) {
+    int index = findAddedIndex(staging, filepath);
+    if (index >= 0) {
+        strncpy(staging->added_hashes[index], hash, HASH_LEN);
+        staging->added_hashes[index][HASH_LEN] = '\0';
+        return 0;
+    }
+
+    if (staging->added_count >= MAX_FILES) {
+        return -1;
+    }
+
+    strncpy(staging->added_files[staging->added_count], filepath, MAX_PATH_LEN - 1);
+    strncpy(staging->added_hashes[staging->added_count], hash, HASH_LEN);
+    staging->added_hashes[staging->added_count][HASH_LEN] = '\0';
+    staging->added_count++;
+    return 1;
+}
+
+// 把工作区文件读进来并算哈希：成功返回 0，读不了返回 -1
+// （只做「文件 → Blob」，不碰暂存区，也不打印）
+static int readFileAsBlob(const char* filepath, Blob* blob) {
+    memset(blob, 0, sizeof(*blob));
+
+    int size = readFileContent(filepath, blob->content, sizeof(blob->content));
+    if (size < 0) {
+        return -1;
+    }
+    blob->size = (size_t)size;
+
+    computeHash(blob->content, blob->hash);
+    return 0;
+}
+
+// ---------- 5.3 添加文件到暂存区 ----------
+int gitletAdd(const char* filepath) {
+    if (filepath == NULL || filepath[0] == '\0') {
+        return -1;
+    }
+
+    if (!fileExists(filepath)) {
+        printf("文件不存在: %s\n", filepath);
+        return -1;
+    }
+
+    // 1. 读文件 → 算哈希 → 存 blob（内容重复时自动跳过）
+    static Blob blob;
+    if (readFileAsBlob(filepath, &blob) != 0) {
+        printf("读取文件失败: %s\n", filepath);
+        return -1;
+    }
+    if (saveBlob(&blob) != 0) {
+        printf("保存文件内容失败: %s\n", filepath);
+        return -1;
+    }
+
+    // 2. 载入暂存区
+    static StagingArea staging;
+    if (loadStagingArea(&staging) != 0) {
+        printf("加载暂存区失败！\n");
+        return -1;
+    }
+
+    // 3. 写入添加列表（更新 or 追加）
+    int action = upsertAdded(&staging, filepath, blob.hash);
+    if (action < 0) {
+        printf("暂存区已满！\n");
+        return -1;
+    }
+
+    // 4. 若同一路径也在移除列表里，说明是「删了又加回来」，撤销那条移除记录
+    int removed_index = findRemovedIndex(&staging, filepath);
+    if (removed_index >= 0) {
+        eraseRemovedAt(&staging, removed_index);
+    }
+
+    if (saveStagingArea(&staging) != 0) {
+        printf("保存暂存区失败！\n");
+        return -1;
+    }
+
+    if (action == 0) {
+        printf("文件已更新到暂存区: %s\n", filepath);
+    } else {
+        printf("文件已添加到暂存区: %s\n", filepath);
+    }
+    return 0;
+}
+
+/* ---------- 5.6 的零件：提交内容组装 ---------- */
+
+// 暂存区是否为空：空则没有东西可提交
+static bool isStagingEmpty(const StagingArea* staging) {
+    return (staging->added_count == 0 && staging->removed_count == 0);
+}
+
+// 继承父提交的文件清单：成功返回 0，父提交文件数越界返回 -1
+static int inheritFiles(Commit* target, const Commit* parent) {
+    if (parent->file_count < 0 || parent->file_count > MAX_FILES) {
+        return -1;
+    }
+
+    target->file_count = parent->file_count;
+    for (int i = 0; i < parent->file_count; i++) {
+        strcpy(target->files[i], parent->files[i]);
+        strcpy(target->file_hashes[i], parent->file_hashes[i]);
+    }
+    return 0;
+}
+
+// 应用「添加/修改」：同名覆盖哈希，新路径追加：成功返回 0，文件数超限返回 -1
+static int applyAddedChanges(Commit* commit, const StagingArea* staging) {
+    for (int i = 0; i < staging->added_count; i++) {
+        const char* path = staging->added_files[i];
+        const char* hash = staging->added_hashes[i];
+
+        int found = -1;
+        for (int j = 0; j < commit->file_count; j++) {
+            if (strcmp(commit->files[j], path) == 0) {
+                found = j;
+                break;
+            }
+        }
+
+        if (found >= 0) {
+            strncpy(commit->file_hashes[found], hash, HASH_LEN);
+            commit->file_hashes[found][HASH_LEN] = '\0';
+        } else {
+            if (commit->file_count >= MAX_FILES) {
+                return -1;
+            }
+            strncpy(commit->files[commit->file_count], path, MAX_PATH_LEN - 1);
+            strncpy(commit->file_hashes[commit->file_count], hash, HASH_LEN);
+            commit->file_hashes[commit->file_count][HASH_LEN] = '\0';
+            commit->file_count++;
+        }
+    }
+    return 0;
+}
+
+// 应用「删除」：把路径从文件清单里摘掉，后面的整体前移：成功返回 0
+static int applyRemovedChanges(Commit* commit, const StagingArea* staging) {
+    for (int i = 0; i < staging->removed_count; i++) {
+        for (int j = 0; j < commit->file_count; j++) {
+            if (strcmp(commit->files[j], staging->removed_files[i]) != 0) {
+                continue;
+            }
+            for (int k = j; k < commit->file_count - 1; k++) {
+                strcpy(commit->files[k], commit->files[k + 1]);
+                strcpy(commit->file_hashes[k], commit->file_hashes[k + 1]);
+            }
+            commit->file_count--;
+            memset(commit->files[commit->file_count], 0, MAX_PATH_LEN);
+            memset(commit->file_hashes[commit->file_count], 0, HASH_LEN + 1);
+            break;
+        }
+    }
+    return 0;
+}
+
+// 计算提交哈希：把父哈希、消息、时间戳、全部文件条目依次续接成一次 djb2
+// 用增量算法而不是 sprintf 拼大字符串——1000 个文件拼起来会超过 300 KB
+static void buildCommitHash(Commit* commit) {
+    char stamp[32];
+    snprintf(stamp, sizeof(stamp), "%ld", (long)commit->timestamp);
+
+    unsigned long hash = 5381UL;
+    hash = extendDjb2(hash, commit->parent_hash);
+    hash = extendDjb2(hash, commit->merge_parent_hash);
+    hash = extendDjb2(hash, commit->message);
+    hash = extendDjb2(hash, stamp);
+
+    for (int i = 0; i < commit->file_count; i++) {
+        hash = extendDjb2(hash, commit->files[i]);
+        hash = extendDjb2(hash, commit->file_hashes[i]);
+    }
+
+    formatHashHex(hash & 0xFFFFFFFFUL, commit->hash);
+}
+
+// 读出 HEAD 指向的分支名：成功返回 0，失败返回 -1
+static int readHeadBranch(char* output, size_t size) {
+    char buffer[MAX_BRANCH_NAME_LEN];
+    int length = readFileContent(HEAD_FILE, buffer, sizeof(buffer) - 1);
+    if (length < 0) {
+        return -1;
+    }
+    buffer[length] = '\0';
+    stripNewline(buffer);
+
+    if (buffer[0] == '\0') {
+        return -1;
+    }
+
+    snprintf(output, size, "%s", buffer);
+    return 0;
+}
+
+// 加载分支：成功返回 0，失败返回 -1
+int loadBranch(const char* branch_name, Branch* branch) {
+    if (branch_name == NULL || branch == NULL) {
+        return -1;
+    }
+
+    char path[MAX_PATH_LEN];
+    if (branchFilePath(branch_name, path, sizeof(path)) != 0) {
+        return -1;
+    }
+    if (!fileExists(path)) {
+        return -1;
+    }
+
+    memset(branch, 0, sizeof(*branch));
+    strncpy(branch->name, branch_name, MAX_BRANCH_NAME_LEN - 1);
+
+    char buffer[HASH_LEN + 8];
+    int length = readFileContent(path, buffer, sizeof(buffer) - 1);
+    if (length < 0) {
+        return -1;
+    }
+    buffer[length] = '\0';
+    stripNewline(buffer);
+
+    strncpy(branch->head_commit, buffer, HASH_LEN);
+    return 0;
+}
+
+// 取当前分支 HEAD 指向的提交哈希：成功返回 0，失败返回 -1
+int getHeadCommitHash(char* hash) {
+    if (hash == NULL) {
+        return -1;
+    }
+
+    char branch_name[MAX_BRANCH_NAME_LEN];
+    if (readHeadBranch(branch_name, sizeof(branch_name)) != 0) {
+        return -1;
+    }
+
+    static Branch branch;   // Branch 很小，static 只为风格统一
+    if (loadBranch(branch_name, &branch) != 0) {
+        return -1;
+    }
+
+    snprintf(hash, HASH_LEN + 1, "%s", branch.head_commit);
+    return 0;
+}
+
+// 把分支指向新的提交：成功返回 0，失败返回 -1
+int updateBranchHead(const char* branch_name, const char* commit_hash) {
+    if (branch_name == NULL || commit_hash == NULL) {
+        return -1;
+    }
+
+    Branch branch;
+    memset(&branch, 0, sizeof(branch));
+    strncpy(branch.name, branch_name, MAX_BRANCH_NAME_LEN - 1);
+    strncpy(branch.head_commit, commit_hash, HASH_LEN);
+
+    return saveBranch(&branch);
+}
+
+// ---------- 5.6 提交 ----------
+int gitletCommit(const char* message) {
+    if (message == NULL || message[0] == '\0') {
+        printf("提交信息不能为空！\n");
+        return -1;
+    }
+
+    // 1. 暂存区为空就别建空提交
+    static StagingArea staging;
+    if (loadStagingArea(&staging) != 0) {
+        printf("加载暂存区失败！\n");
+        return -1;
+    }
+    if (isStagingEmpty(&staging)) {
+        printf("暂存区为空，没有需要提交的内容！\n");
+        return -1;
+    }
+
+    // 2. 拿到父提交（当前分支 HEAD）
+    char head_hash[HASH_LEN + 1];
+    if (getHeadCommitHash(head_hash) != 0) {
+        printf("获取当前HEAD失败，请确认仓库已初始化！\n");
+        return -1;
+    }
+
+    // Commit 约 290 KB，两个一起放栈上会爆，统一用 static
+    static Commit parent_commit;
+    if (loadCommit(head_hash, &parent_commit) != 0) {
+        printf("加载父提交失败: %s\n", head_hash);
+        return -1;
+    }
+
+    // 3. 新提交 = 父提交的文件清单 + 暂存区的改动
+    static Commit new_commit;
+    memset(&new_commit, 0, sizeof(new_commit));
+
+    if (inheritFiles(&new_commit, &parent_commit) != 0) {
+        printf("父提交文件清单异常！\n");
+        return -1;
+    }
+    if (applyAddedChanges(&new_commit, &staging) != 0) {
+        printf("提交的文件数量超出上限！\n");
+        return -1;
+    }
+    applyRemovedChanges(&new_commit, &staging);
+
+    // 4. 元信息 + 哈希
+    strncpy(new_commit.parent_hash, head_hash, HASH_LEN);
+    strcpy(new_commit.merge_parent_hash, "00000000");
+    strncpy(new_commit.message, message, MAX_MESSAGE_LEN - 1);
+    new_commit.timestamp = time(NULL);
+    buildCommitHash(&new_commit);
+
+    // 5. 落盘：提交 → 分支指针 → 清空暂存区
+    if (saveCommit(&new_commit) != 0) {
+        printf("保存提交失败！\n");
+        return -1;
+    }
+
+    char branch_name[MAX_BRANCH_NAME_LEN];
+    if (readHeadBranch(branch_name, sizeof(branch_name)) != 0) {
+        printf("读取当前分支失败！\n");
+        return -1;
+    }
+    if (updateBranchHead(branch_name, new_commit.hash) != 0) {
+        printf("更新分支指针失败！\n");
+        return -1;
+    }
+
+    staging.added_count = 0;
+    staging.removed_count = 0;
+    memset(staging.added_files, 0, sizeof(staging.added_files));
+    memset(staging.added_hashes, 0, sizeof(staging.added_hashes));
+    memset(staging.removed_files, 0, sizeof(staging.removed_files));
+
+    if (saveStagingArea(&staging) != 0) {
+        printf("清空暂存区失败！\n");
+        return -1;
+    }
+
+    printf("提交成功！提交ID: %s\n", new_commit.hash);
+    printf("[%s %s] %s\n", branch_name, new_commit.hash, new_commit.message);
     return 0;
 }

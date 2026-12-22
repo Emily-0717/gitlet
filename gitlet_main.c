@@ -36,6 +36,14 @@ static int dispatchCommand(int argc, char* argv[]) {
         return gitletInit() == 0 ? 0 : 1;
     }
 
+    if (strcmp(command, "add") == 0) {
+        return gitletAdd(argv[2]) == 0 ? 0 : 1;
+    }
+
+    if (strcmp(command, "commit") == 0) {
+        return gitletCommit(argv[2]) == 0 ? 0 : 1;
+    }
+
     printf("gitlet: 命令「%s」尚未实现\n", command);
     return 1;
 }

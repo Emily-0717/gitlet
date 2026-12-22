@@ -20,7 +20,7 @@ static void printUsage(void) {
 }
 
 // 命令分发：返回 0 表示执行成功，非 0 表示失败
-// 各命令的功能函数在后续阶段实现，这里先占位
+// 只做「命令名 → 功能函数」的映射，各命令的参数细节在后续阶段补齐
 static int dispatchCommand(int argc, char* argv[]) {
     const char* command = argv[1];
 
@@ -30,6 +30,10 @@ static int dispatchCommand(int argc, char* argv[]) {
             printf("错误: %s 需要一个参数\n", command);
             return 1;
         }
+    }
+
+    if (strcmp(command, "init") == 0) {
+        return gitletInit() == 0 ? 0 : 1;
     }
 
     printf("gitlet: 命令「%s」尚未实现\n", command);
